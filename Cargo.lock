@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "sshoxy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "sshoxy-bin"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "sshoxy-haas"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",

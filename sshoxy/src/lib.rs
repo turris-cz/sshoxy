@@ -2,17 +2,47 @@ use async_trait::async_trait;
 use russh::server::{Msg, Session};
 use russh::*;
 use russh::{MethodKind, MethodSet};
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::SocketAddr;
 use tokio::sync::Mutex;
 
-/// Deals with connection from proxy to ssh server
+// ── SshServerHandler ─────────────────────────────────────────────────────────
+
+/// Deals with connection from proxy to upstream SSH server.
 #[derive(Clone)]
 struct SshServerHandler {
     propagate_channel_failure: bool,
-    /// ssh client's channel to ssh server
-    /// is used to send data from ssh server back to client
+    /// Write half of the channel back to the connected SSH client.
     client_writer: Arc<Mutex<Option<ChannelWriteHalf<Msg>>>>,
     client_session_handle: Arc<Mutex<Option<server::Handle>>>,
+}
+
+impl SshServerHandler {
+    /// Extract the client-side `ChannelId` and `server::Handle` together.
+    /// Returns `None` if either is not yet populated, logging a warning.
+    async fn client_id_and_handle(
+        &self,
+        context: &str,
+    ) -> Option<(ChannelId, server::Handle)> {
+        let writer_guard = self.client_writer.lock().await;
+        let channel_id = match writer_guard.as_ref() {
+            Some(w) => w.id(),
+            None => {
+                log::warn!("{}: client writer not ready, dropping frame", context);
+                return None;
+            }
+        };
+        drop(writer_guard);
+        let handle_guard = self.client_session_handle.lock().await;
+        match handle_guard.as_ref() {
+            Some(h) => Some((channel_id, h.clone())),
+            None => {
+                log::warn!("{}: client session handle not ready, dropping frame", context);
+                None
+            }
+        }
+    }
 }
 
 impl client::Handler for SshServerHandler {
@@ -25,16 +55,13 @@ impl client::Handler for SshServerHandler {
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         log::debug!("SSH server client: channel success (id={})", channel);
-        // Get channel id of connected client
-        let channel_id = self.client_writer.lock().await.as_ref().unwrap().id();
-        self.client_session_handle
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .channel_success(channel_id)
-            .await
-            .map_err(|e| Error::Disconnect)
+        if let Some((client_id, handle)) = self.client_id_and_handle("channel_success").await {
+            handle
+                .channel_success(client_id)
+                .await
+                .map_err(|_| Error::Disconnect)?;
+        }
+        Ok(())
     }
 
     #[allow(unused_variables)]
@@ -44,20 +71,16 @@ impl client::Handler for SshServerHandler {
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         log::debug!("SSH server client: channel failure (id={})", channel);
-        if self.propagate_channel_failure {
-            // Get channel id of connected client
-            let channel_id = self.client_writer.lock().await.as_ref().unwrap().id();
-            self.client_session_handle
-                .lock()
-                .await
-                .as_ref()
-                .unwrap()
-                .channel_failure(channel_id)
-                .await
-                .map_err(|e| Error::Disconnect)
-        } else {
-            Ok(())
+        if !self.propagate_channel_failure {
+            return Ok(());
         }
+        if let Some((client_id, handle)) = self.client_id_and_handle("channel_failure").await {
+            handle
+                .channel_failure(client_id)
+                .await
+                .map_err(|_| Error::Disconnect)?;
+        }
+        Ok(())
     }
 
     #[allow(unused_variables)]
@@ -73,13 +96,14 @@ impl client::Handler for SshServerHandler {
             data.len(),
             channel
         );
-        self.client_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .extended_data(ext, data)
-            .await
+        let guard = self.client_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.extended_data(ext, data).await,
+            None => {
+                log::warn!("extended_data: client writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -94,21 +118,26 @@ impl client::Handler for SshServerHandler {
             data.len(),
             channel
         );
-        self.client_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .data(data)
-            .await
+        let guard = self.client_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.data(data).await,
+            None => {
+                log::warn!("data: client writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
+    /// NOTE: upstream host-key verification is intentionally bypassed here.
+    /// This is a deliberate design choice for honeypot use-cases where the
+    /// upstream server may not have a known/stable key. Any deployment that
+    /// requires MITM protection **must not** use this library as-is and should
+    /// implement its own `client::Handler` with proper key pinning.
     #[allow(unused_variables)]
     async fn check_server_key(
         &mut self,
         server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // bypass server key checking
         Ok(true)
     }
 
@@ -119,13 +148,14 @@ impl client::Handler for SshServerHandler {
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         log::debug!("SSH server client: channel close (id={})", channel);
-        self.client_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .close()
-            .await
+        let guard = self.client_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.close().await,
+            None => {
+                log::warn!("channel_close: client writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -135,13 +165,14 @@ impl client::Handler for SshServerHandler {
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         log::debug!("SSH server client: channel eof (id={})", channel);
-        self.client_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .eof()
-            .await
+        let guard = self.client_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.eof().await,
+            None => {
+                log::warn!("channel_eof: client writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -156,25 +187,30 @@ impl client::Handler for SshServerHandler {
             exit_status,
             channel
         );
-        // Get channel id of connected client
-        let channel_id = self.client_writer.lock().await.as_ref().unwrap().id();
-        self.client_session_handle
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .exit_status_request(channel_id, exit_status)
-            .await
-            .map_err(|_| Error::Disconnect)
+        if let Some((client_id, handle)) = self.client_id_and_handle("exit_status").await {
+            handle
+                .exit_status_request(client_id, exit_status)
+                .await
+                .map_err(|_| Error::Disconnect)?;
+        }
+        Ok(())
     }
 }
 
+// ── ProxyHooks ────────────────────────────────────────────────────────────────
+
 #[async_trait]
-/// All functions in this trait could be overriden by client library
+/// Extension trait for `Proxy<T>`.
+///
+/// Implement this on your handler type to intercept and transform credentials
+/// (and, in future, other events) before they reach the upstream server.
+/// All methods have default no-op implementations.
 pub trait ProxyHooks: server::Handler {
-    /// Function is triggered in auth_password
-    /// and can be used to override password or username
-    /// before authentication attempt to Ssh server is made
+    /// Called during password authentication, before the credentials are
+    /// forwarded to the upstream server.
+    ///
+    /// The returned `(user, password)` pair is what gets forwarded. Override
+    /// to inject metadata, log, or modify credentials.
     #[allow(unused_variables)]
     async fn pre_auth_password(
         &mut self,
@@ -186,22 +222,37 @@ pub trait ProxyHooks: server::Handler {
     }
 }
 
-/// Main structure representing proxy
+// ── Proxy<T> ──────────────────────────────────────────────────────────────────
+
+/// Main structure representing the SSH proxy.
 ///
-/// Ssh server function of the proxy are implemented here
+/// Implements `server::Handler` and delegates credential-related decisions to
+/// the inner `T: ProxyHooks`. Create one instance with [`Proxy::new`] and pass
+/// it to `russh::server::Server::new_client` via [`Proxy::clone_with_peer_addr`].
+///
+/// # Limitations
+///
+/// **Single-channel only.** Only one `channel_open_session` per connection is
+/// supported. A second `channel_open_session` will overwrite the writer for the
+/// first channel. SSH connection multiplexing (`direct-tcpip`, agent/X11
+/// forwarding, multiple sessions) is not currently supported.
 pub struct Proxy<T>
 where
     T: server::Handler + Clone,
 {
     handler: T,
     propagate_channel_failure: bool,
-    peer_addr: Option<std::net::SocketAddr>,
+    peer_addr: Option<SocketAddr>,
     client_writer: Arc<Mutex<Option<ChannelWriteHalf<Msg>>>>,
     client_session_handle: Arc<Mutex<Option<server::Handle>>>,
     server_writer: Arc<Mutex<Option<ChannelWriteHalf<client::Msg>>>>,
     server_config: Arc<russh::client::Config>,
     server_addr: SocketAddr,
-    id: usize,
+    /// Shared counter incremented once per `clone()`, giving each accepted
+    /// connection a unique id for log correlation.
+    connection_counter: Arc<AtomicUsize>,
+    /// Unique id for this connection (0 = the template; 1+ = live connections).
+    connection_id: usize,
 }
 
 impl<T> Clone for Proxy<T>
@@ -209,6 +260,7 @@ where
     T: server::Handler + Clone,
 {
     fn clone(&self) -> Self {
+        let connection_id = self.connection_counter.fetch_add(1, Ordering::Relaxed) + 1;
         Self {
             handler: self.handler.clone(),
             propagate_channel_failure: self.propagate_channel_failure,
@@ -218,7 +270,8 @@ where
             server_writer: Arc::new(Mutex::new(None)),
             server_config: self.server_config.clone(),
             server_addr: self.server_addr,
-            id: self.id + 1,
+            connection_counter: self.connection_counter.clone(),
+            connection_id,
         }
     }
 }
@@ -227,7 +280,10 @@ impl<T> Proxy<T>
 where
     T: server::Handler + Clone,
 {
-    /// Creates new Proxy instance
+    /// Creates a new `Proxy` template.
+    ///
+    /// Call [`Proxy::clone_with_peer_addr`] (or `clone()`) inside
+    /// `server::Server::new_client` to get a fresh per-connection instance.
     pub fn new(
         handler: T,
         server_config: russh::client::Config,
@@ -243,11 +299,15 @@ where
             server_writer: Arc::new(Mutex::new(None)),
             server_config: Arc::new(server_config),
             server_addr,
-            id: 0,
+            connection_counter: Arc::new(AtomicUsize::new(0)),
+            connection_id: 0,
         }
     }
 
-    /// Clones with new client
+    /// Returns a clone with the peer address set.
+    ///
+    /// Use this in `server::Server::new_client` so that `peer_addr` is
+    /// propagated to `ProxyHooks::pre_auth_password`.
     pub fn clone_with_peer_addr(&self, peer_addr: Option<SocketAddr>) -> Self {
         let mut cloned = self.clone();
         cloned.peer_addr = peer_addr;
@@ -268,7 +328,7 @@ where
         submethods: &str,
         response: Option<server::Response<'a>>,
     ) -> Result<server::Auth, Self::Error> {
-        log::debug!("Connected client: auth_keyboard_interactive");
+        log::debug!("Connected client ({}): auth_keyboard_interactive", self.connection_id);
         let mut methods = MethodSet::empty();
         methods.push(MethodKind::Password);
         Ok(server::Auth::Reject {
@@ -278,7 +338,7 @@ where
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
-        log::debug!("Connected client: auth_succeeded");
+        log::debug!("Connected client ({}): auth_succeeded", self.connection_id);
         *self.client_session_handle.lock().await = Some(session.handle());
         Ok(())
     }
@@ -289,7 +349,7 @@ where
         user: &str,
         public_key: &russh::keys::PublicKey,
     ) -> Result<server::Auth, Self::Error> {
-        log::debug!("Connected client: auth_publickey");
+        log::debug!("Connected client ({}): auth_publickey", self.connection_id);
         let mut methods = MethodSet::empty();
         methods.push(MethodKind::Password);
         Ok(server::Auth::Reject {
@@ -304,12 +364,18 @@ where
         channel: Channel<Msg>,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        log::debug!("Connected client: open_session (id={})", channel.id());
+        log::debug!(
+            "Connected client ({}): open_session (id={})",
+            self.connection_id,
+            channel.id()
+        );
         let (mut reader, writer) = channel.split();
         *self.client_writer.lock().await = Some(writer);
 
-        // we need to read the channel otherwise messages got stuck
-        // when channel_buffer_size is reached
+        // Drain the channel's read half in a background task.
+        // Without this drain the internal buffer fills up once
+        // `channel_buffer_size` is reached and all writes stall.
+        // The task terminates automatically when the channel closes.
         tokio::spawn(async move { while let Some(_msg) = reader.wait().await {} });
 
         Ok(true)
@@ -321,13 +387,12 @@ where
         user: &str,
         password: &str,
     ) -> Result<server::Auth, Self::Error> {
-        log::debug!("Connected client: auth_password");
+        log::debug!("Connected client ({}): auth_password", self.connection_id);
         let (user, password) = self
             .handler
             .pre_auth_password(user.to_owned(), password.to_owned(), self.peer_addr)
             .await;
 
-        // share proxy->client structs
         let client_channel = Arc::new(Mutex::new(None));
         let client_session_handle = Arc::new(Mutex::new(None));
         let mut server_handle = client::connect(
@@ -340,7 +405,24 @@ where
             },
         )
         .await?;
-        server_handle.authenticate_password(user, password).await?;
+
+        let auth_result = server_handle
+            .authenticate_password(user, password)
+            .await?;
+
+        if !auth_result.success() {
+            log::debug!(
+                "Connected client ({}): upstream server rejected credentials",
+                self.connection_id
+            );
+            let mut methods = MethodSet::empty();
+            methods.push(MethodKind::Password);
+            return Ok(server::Auth::Reject {
+                proceed_with_methods: Some(methods),
+                partial_success: false,
+            });
+        }
+
         let channel = server_handle.channel_open_session().await?;
 
         self.client_writer = client_channel;
@@ -349,8 +431,9 @@ where
         let (mut reader, writer) = channel.split();
         *self.server_writer.lock().await = Some(writer);
 
-        // we need to read the channel otherwise messages got stuck
-        // when channel_buffer_size is reached
+        // Same drain pattern as `channel_open_session` above — keeps the
+        // upstream channel from stalling while Handler callbacks handle the
+        // data forwarding.
         tokio::spawn(async move { while let Some(_msg) = reader.wait().await {} });
 
         Ok(server::Auth::Accept)
@@ -368,17 +451,18 @@ where
         modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: pty_request (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .request_pty(
-                true, term, col_width, row_height, pix_width, pix_height, modes,
-            )
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): pty_request (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w
+                .request_pty(true, term, col_width, row_height, pix_width, pix_height, modes)
+                .await
+                .map_err(Into::into),
+            None => {
+                log::warn!("pty_request: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -387,15 +471,15 @@ where
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: shell_request (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .request_shell(true)
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): shell_request (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.request_shell(true).await.map_err(Into::into),
+            None => {
+                log::warn!("shell_request: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -406,15 +490,18 @@ where
         variable_value: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: env_request (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .set_env(true, variable_name, variable_value)
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): env_request (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w
+                .set_env(true, variable_name, variable_value)
+                .await
+                .map_err(Into::into),
+            None => {
+                log::warn!("env_request: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -425,12 +512,19 @@ where
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         log::debug!(
-            "Connected client: got data (size={}) (id={})",
+            "Connected client ({}): got data (size={}) (id={})",
+            self.connection_id,
             data.len(),
             channel
         );
         let guard = self.server_writer.lock().await;
-        guard.as_ref().unwrap().data(data).await.map_err(Into::into)
+        match guard.as_ref() {
+            Some(w) => w.data(data).await.map_err(Into::into),
+            None => {
+                log::warn!("data: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -442,18 +536,19 @@ where
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         log::debug!(
-            "Connected client: got extended data (size={}) (id={})",
+            "Connected client ({}): got extended data (size={}) (id={})",
+            self.connection_id,
             data.len(),
             channel
         );
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .extended_data(code, data)
-            .await
-            .map_err(Into::into)
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.extended_data(code, data).await.map_err(Into::into),
+            None => {
+                log::warn!("extended_data: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -462,15 +557,15 @@ where
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: channel_close (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .close()
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): channel_close (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.close().await.map_err(Into::into),
+            None => {
+                log::warn!("channel_close: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -479,15 +574,15 @@ where
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: channel_eof (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .eof()
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): channel_eof (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.eof().await.map_err(Into::into),
+            None => {
+                log::warn!("channel_eof: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -497,15 +592,15 @@ where
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: exec_request (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .exec(true, data)
-            .await
-            .map_err(Into::into)
+        log::debug!("Connected client ({}): exec_request (id={})", self.connection_id, channel);
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w.exec(true, data).await.map_err(Into::into),
+            None => {
+                log::warn!("exec_request: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -518,14 +613,21 @@ where
         pix_height: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        log::debug!("Connected client: window change request (id={})", channel);
-        self.server_writer
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .window_change(col_width, row_height, pix_width, pix_height)
-            .await
-            .map_err(Into::into)
+        log::debug!(
+            "Connected client ({}): window change request (id={})",
+            self.connection_id,
+            channel
+        );
+        let guard = self.server_writer.lock().await;
+        match guard.as_ref() {
+            Some(w) => w
+                .window_change(col_width, row_height, pix_width, pix_height)
+                .await
+                .map_err(Into::into),
+            None => {
+                log::warn!("window_change_request: server writer not ready, dropping frame");
+                Ok(())
+            }
+        }
     }
 }

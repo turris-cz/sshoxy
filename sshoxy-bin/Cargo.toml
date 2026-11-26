@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+env_logger = "0"
 clap = { version = "4", features = ["derive"] }
 log = { workspace = true }
 rand = { workspace = true }

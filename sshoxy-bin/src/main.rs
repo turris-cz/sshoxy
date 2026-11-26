@@ -53,7 +53,7 @@ fn make_key(args: &Args) -> Result<PrivateKey, i32> {
     } else {
         log::info!("Generating SSH key");
         Ok(PrivateKey::random(
-            &mut russh::keys::signature::rand_core::OsRng,
+            &mut rand::rng(),
             russh::keys::Algorithm::Rsa {
                 hash: Some(russh::keys::HashAlg::Sha512),
             },

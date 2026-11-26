@@ -136,7 +136,7 @@ impl client::Handler for SshServerHandler {
     #[allow(unused_variables)]
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -347,7 +347,7 @@ where
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &russh::keys::PublicKey,
+        public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         log::debug!("Connected client ({}): auth_publickey", self.connection_id);
         let mut methods = MethodSet::empty();
@@ -362,8 +362,9 @@ where
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         log::debug!(
             "Connected client ({}): open_session (id={})",
             self.connection_id,
@@ -378,7 +379,8 @@ where
         // The task terminates automatically when the channel closes.
         tokio::spawn(async move { while let Some(_msg) = reader.wait().await {} });
 
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     #[allow(unused_variables)]
